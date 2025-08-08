@@ -7,9 +7,10 @@ import {
   Table as TableIcon,
 } from "lucide-react";
 import { z } from "zod";
-import { DataGrid } from "react-data-grid";
+import { DataGrid, textEditor } from "react-data-grid";
 import { Link, createFileRoute } from "@tanstack/react-router";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useMutation, useQuery } from "@tanstack/react-query";
+import { useEffect, useMemo, useState } from "react";
 import { CodeBlock, irBlack as CodeDarkTheme } from "react-code-blocks";
 
 import { cn } from "@/lib/utils";
@@ -21,7 +22,7 @@ import {
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useTheme } from "@/provider/theme.provider";
-import { fetchTable, fetchTableData, fetchTables } from "@/api";
+import { fetchQuery, fetchTable, fetchTableData, fetchTables } from "@/api";
 import { InfoCard, InfoCardProps } from "@/components/info-card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
@@ -187,6 +188,21 @@ function isAtBottom({ currentTarget }: React.UIEvent<HTMLDivElement>): boolean {
 type TableDataProps = {
   name: string;
 };
+type RowRecord = Record<string, unknown>;
+type ChangeData = { indexes?: number[]; column?: { key: string } };
+
+function getVal(row: RowRecord, key: string): unknown {
+  return row[key];
+}
+
+function isSafeIdentifier(id: string): boolean {
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(id);
+}
+
+function formatIdentifier(id: string): string {
+  return isSafeIdentifier(id) ? id : "";
+}
+
 function TableData({ name }: TableDataProps) {
   const currentTheme = useTheme();
   const { isLoading, data, fetchNextPage, hasNextPage } = useInfiniteQuery({
@@ -199,6 +215,41 @@ function TableData({ name }: TableDataProps) {
     },
   });
 
+  const columns = useMemo(
+    () =>
+      data
+        ? data.pages[0].columns.map((col) => ({
+          key: col,
+          name: col,
+          editable: true,
+          renderEditCell: textEditor,
+        }))
+        : [],
+    [data],
+  );
+
+  const initialRows = useMemo(() => {
+    if (!data) return [] as RowRecord[];
+    const grouped = data.pages.map((page) =>
+      page.rows.map((row) =>
+        row.reduce((acc, curr, i) => {
+          acc[page.columns[i]] = curr;
+          return acc;
+        }, {} as RowRecord),
+      ),
+    ) as RowRecord[][];
+    return ([] as RowRecord[]).concat(...grouped);
+  }, [data]);
+
+  const [rows, setRows] = useState<RowRecord[]>(initialRows);
+  useEffect(() => {
+    setRows(initialRows);
+  }, [initialRows]);
+
+  const { mutate } = useMutation({
+    mutationFn: (sql: string) => fetchQuery(sql),
+  });
+
   if (!data) return <Skeleton className="h-[400px]" />;
 
   function handleScroll(event: React.UIEvent<HTMLDivElement>) {
@@ -206,23 +257,45 @@ function TableData({ name }: TableDataProps) {
     fetchNextPage();
   }
 
-  const columns = data.pages[0].columns.map((col) => ({ key: col, name: col }));
+  function toSqlLiteral(value: unknown): string {
+    if (value === null || value === undefined) return "NULL";
+    if (typeof value === "number") return String(value);
+    if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+    // Fallback stringify for objects/strings; simple SQL single-quote escaping
+    const s = typeof value === "string" ? value : JSON.stringify(value);
+    return `'${s.replace(/'/g, "''")}'`;
+  }
 
-  const grouped = data.pages.map((page) =>
-    page.rows.map((row) =>
-      row.reduce((acc, curr, i) => {
-        acc[page.columns[i]] = curr;
-        return acc;
-      }, {}),
-    ),
-  ) as never[][];
-  const rows = [].concat(...grouped);
+  function handleRowsChange(newRows: RowRecord[], dataChange?: ChangeData) {
+    setRows(newRows);
+    const rowIndex: number | undefined = dataChange?.indexes?.[0];
+    const colKey: string | undefined = dataChange?.column?.key;
+    if (rowIndex === undefined || !colKey) return;
+    const oldRow: RowRecord = rows[rowIndex] ?? {};
+    const newRow: RowRecord = newRows[rowIndex] ?? {};
+    if (getVal(oldRow, colKey) === getVal(newRow, colKey)) return;
+
+    const idCol = (columns.find((c) => c.key === "id")?.key ?? columns[0]?.key) as
+      | string
+      | undefined;
+    if (!idCol) return;
+    const whereVal = getVal(oldRow, idCol);
+    const setVal = getVal(newRow, colKey);
+    const tableIdent = formatIdentifier(name);
+    const colIdent = formatIdentifier(colKey);
+    const idIdent = formatIdentifier(idCol);
+    if (!tableIdent || !colIdent || !idIdent) return;
+    const sql = `UPDATE ${tableIdent} SET ${colIdent} = ${toSqlLiteral(setVal)} WHERE ${idIdent} = ${toSqlLiteral(whereVal)};`;
+    mutate(sql);
+  }
 
   return (
-    <DataGrid
+    <DataGrid<RowRecord>
       rows={rows}
       columns={columns}
+      onRowsChange={handleRowsChange}
       onScroll={handleScroll}
+      rowKeyGetter={(row) => String(getVal(row, (columns.find((c) => c.key === "id")?.key as string) ?? (columns[0]?.key as string) ?? "id"))}
       defaultColumnOptions={{ resizable: true }}
       className={cn(currentTheme === "light" ? "rdg-light" : "rdg-dark")}
     />
